@@ -1,0 +1,47 @@
+# Virtual environment
+venv/
+.venv/
+
+# PyCharm project settings
+.idea/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Logs
+logs/
+*/logs/
+*.log
+*.out
+
+# RL checkpoints & models
+models/
+checkpoints/
+*.zip
+*.ckpt
+*.pth
+
+# TensorBoard files
+runs/
+tboard/
+events.out.tfevents.*
+
+# Large datasets / recordings
+data/
+datasets/
+recordings/
+*.mp4
+*.avi
+*.bag
+*.csv
+
+# Build artifacts
+build/
+dist/
+
+# OS files
+.DS_Store
+Thumbs.db
