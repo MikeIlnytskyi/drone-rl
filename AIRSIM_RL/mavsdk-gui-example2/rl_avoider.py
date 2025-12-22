@@ -1,91 +1,100 @@
-# rl_avoider.py
 from __future__ import annotations
-
 import numpy as np
 from stable_baselines3 import PPO
+import gymnasium as gym
+
 
 
 class RLAvoider:
-    """
-    Обгортка над PPO-моделлю, яка:
-    - завантажує модель з .zip
-    - приймає lidar + z + remaining_x
-    - підганяє вектор obs під розмірність, яку очікує модель
-    - повертає (dvx, dvy) для offboard-контролю
-    """
 
     def __init__(self, num_rays: int = 32, model_path: str | None = None):
         self.num_rays = num_rays
         self.model = None
+        # Базова розмірність одного кадру: 32 промені + remaining_x + vx + vy
+        self.single_obs_dim = self.num_rays + 3
+        self.obs_dim = self.single_obs_dim  # За замовчуванням
+
+        # Буфер для історії кадрів (для FrameStacking)
+        self.frame_stack = None
+        self.n_stack = 1
 
         if model_path is not None:
             print(f"[RLAvoider] Loading PPO model from: {model_path}")
             self.model = PPO.load(model_path)
             print("[RLAvoider] Model loaded successfully.")
-            # яку розмірність стану очікує модель
+
+            # Визначаємо, яку розмірність очікує модель
             self.obs_dim = int(self.model.observation_space.shape[0])
             print(f"[RLAvoider] Model expects obs_dim = {self.obs_dim}")
-        else:
-            print("[RLAvoider] No model_path provided, using heuristic.")
-            # fallback: 32 + z + remaining_x
-            self.obs_dim = self.num_rays + 2
 
-    def _build_obs(self, lidar, z: float, remaining_x: float) -> np.ndarray:
+            # Перевіряємо, чи використовувався FrameStacking при навчанні
+            if self.obs_dim > self.single_obs_dim:
+                if self.obs_dim % self.single_obs_dim == 0:
+                    self.n_stack = self.obs_dim // self.single_obs_dim
+                    print(f"[RLAvoider] Detected FrameStacking: k={self.n_stack} frames.")
+                    # Ініціалізуємо буфер нулями
+                    self.frame_stack = np.zeros((self.n_stack, self.single_obs_dim), dtype=np.float32)
+                else:
+                    print(
+                        f"[RLAvoider] WARNING: Model obs_dim ({self.obs_dim}) is not a multiple of single frame dim ({self.single_obs_dim}). Input will be padded, results may be poor.")
+
+    def _build_obs(self, rays, remaining_x: float, vx: float, vy: float) -> np.ndarray:
         """
-        Формує вектор стану і автоматично
-        доповнює/обрізає до потрібної довжини.
+        Формує вектор стану одного кадру.
         """
-        lidar = np.asarray(lidar, dtype=np.float32).reshape(-1)
+        rays = np.asarray(rays, dtype=np.float32).reshape(-1)
 
-        # якщо з якоїсь причини довжина lidar не співпала
-        if lidar.shape[0] != self.num_rays:
-            print(
-                f"[RLAvoider] Warning: lidar len={lidar.shape[0]}, "
-                f"expected {self.num_rays}. Resizing."
-            )
-            lidar = np.resize(lidar, (self.num_rays,))
+        # Гарантуємо правильний розмір променів
+        if rays.shape[0] != self.num_rays:
+            rays = np.resize(rays, (self.num_rays,))
 
-        base = np.array([z, remaining_x], dtype=np.float32)
-        obs = np.concatenate([lidar, base])  # зараз 32 + 2 = 34
+        # Формуємо базовий вектор: [rays, remaining_x, vx, vy]
+        base_obs = np.concatenate([
+            rays,
+            np.array([remaining_x, vx, vy], dtype=np.float32)
+        ])
 
+        return base_obs.astype(np.float32)
 
-        if obs.shape[0] < self.obs_dim:
-            pad = self.obs_dim - obs.shape[0]
-            obs = np.pad(obs, (0, pad), mode="constant", constant_values=0.0)
-        elif obs.shape[0] > self.obs_dim:
-            # обрізаємо зайве
-            obs = obs[: self.obs_dim]
+    def update_frame_stack(self, new_obs):
+        """Оновлює буфер історії кадрів."""
+        if self.frame_stack is None:
+            return new_obs
 
-        return obs.astype(np.float32)
+        # Зсуваємо історію назад (викидаємо найстаріший кадр)
+        self.frame_stack[:-1] = self.frame_stack[1:]
+        # Додаємо новий кадр в кінець
+        self.frame_stack[-1] = new_obs
+        # Сплющуємо буфер в один довгий вектор
+        return self.frame_stack.flatten()
 
-    def get_action(self, lidar, z: float, remaining_x: float) -> tuple[float, float]:
+    def get_action(self, rays, remaining_x: float, vx: float, vy: float) -> tuple[float, float]:
         """
-        Повертає (dvx, dvy) для offboard керування.
-        Якщо модель не завантажена – простий евристичний fallback.
+        Повертає (dvx, dvy).
+        Приймає повний набір даних, необхідний агенту.
         """
         if self.model is None:
-            # простий хардкод-евристика, щоб не падати
-            min_dist = float(np.min(lidar)) if len(lidar) > 0 else 10.0
-            if min_dist < 2.0:
-                # тікаємо вбік
-                return 0.0, 0.5
+            # Простий fallback, якщо модель не завантажилась
+            return 0.0, 0.0
+
+        # 1. Будуємо спостереження за поточний кадр
+        current_obs = self._build_obs(rays, remaining_x, vx, vy)
+
+        # 2. Оновлюємо стек кадрів і отримуємо повний вектор стану
+        final_obs = self.update_frame_stack(current_obs)
+
+        # 3. Якщо розмірність все ще не збігається (наприклад, модель чекає 140, а ми нарахували інше)
+        # Це крайній випадок, просто паддимо нулями, щоб не впасти.
+        if final_obs.shape[0] != self.obs_dim:
+            if final_obs.shape[0] < self.obs_dim:
+                pad = self.obs_dim - final_obs.shape[0]
+                final_obs = np.pad(final_obs, (0, pad), mode="constant")
             else:
-                # летимо вперед
-                return 0.5, 0.0
+                final_obs = final_obs[:self.obs_dim]
 
-        obs = self._build_obs(lidar, z, remaining_x)
-
-        action, _ = self.model.predict(obs, deterministic=True)
+        # 4. Отримуємо дію від моделі
+        action, _ = self.model.predict(final_obs, deterministic=True)
 
         dvx = float(action[0])
-        dvy = float(action[1]) if action.shape[0] > 1 else 0.0
+        dvy = float(action[1])
         return dvx, dvy
-
-    def fake_lidar(self) -> np.ndarray:
-
-        lidar = np.ones(self.num_rays, dtype=np.float32) * 10.0
-        if np.random.rand() < 0.1:
-            idx = self.num_rays // 2
-            lidar[idx] = 1.5
-        return lidar
-

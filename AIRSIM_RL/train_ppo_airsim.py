@@ -10,7 +10,7 @@ import gymnasium as gym
 from stable_baselines3 import PPO
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback, BaseCallback
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack
 
 # додаємо AIRSIM_RL у sys.path
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +19,8 @@ if CURRENT_DIR not in sys.path:
 
 #from env_airsim_drone import AirSimDroneEnv
 from env_airsim_drone_yolo import AirSimDroneEnvYOLO as AirSimDroneEnv
+
+from db_manager import DroneDBManager
 
 # ==========================================
 # Debug Callback — показує прогрес тренування
@@ -46,7 +48,7 @@ TOTAL_TIMESTEPS = 200_000
 CHECKPOINT_DIR = "./ppo_checkpoints"
 CHECKPOINT_PREFIX = "ppo_airsim"
 TENSORBOARD_LOG_DIR = "./tb_airsim"
-
+DB_NAME = "drone_training.db"
 
 def get_latest_checkpoint() -> Optional[str]:
     if not os.path.exists(CHECKPOINT_DIR):
@@ -74,16 +76,50 @@ def get_latest_checkpoint() -> Optional[str]:
 def main():
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
+    run_name = "yolo_dynamic_with_db_logging"
 
+    # Параметри навчання
+    n_steps = 2048
+    batch_size = 64
+    learning_rate = 3e-4
+    gamma = 0.99
+    model_type = "PPO_MlpPolicy"
+
+    # Підключаємося до БД тільки для запису параметрів
+    try:
+        db = DroneDBManager(db_path=DB_NAME)
+
+        params_dict = {
+            "n_steps": n_steps,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            "gamma": gamma,
+            "n_stack": 4,
+            "env_config": "dynamic_obstacles_aggressive_rewards"
+        }
+
+        db.log_agent_params(
+            experiment_name=run_name,
+            total_timesteps=TOTAL_TIMESTEPS,
+            model_type=model_type,
+            params_dict=params_dict
+        )
+        db.close()  # Закриваємо це з'єднання, середовище відкриє своє
+    except Exception as e:
+        print(f"[Warning] Could not log agent params to DB: {e}")
+
+    # ---------------------------------------------------------
     def make_env():
-        env = AirSimDroneEnv()
-
+        #env = AirSimDroneEnv()
+        env = AirSimDroneEnv(db_path=DB_NAME)
         env = Monitor(env, filename=None, allow_early_resets=True)
         return env
 
 
     env = DummyVecEnv([make_env])
-    print("[train_ppo_airsim] Env created")
+    env = VecFrameStack(env, n_stack=4)
+    print("[train_ppo_airsim] Env created with FrameStack(4)")
+    #print("[train_ppo_airsim] Env created")
 
 
     ckpt_path = get_latest_checkpoint()
@@ -97,10 +133,10 @@ def main():
             env,
             verbose=1,
             tensorboard_log=TENSORBOARD_LOG_DIR,
-            n_steps=2048,
-            batch_size=64,
-            learning_rate=3e-4,
-            gamma=0.99,
+            n_steps=n_steps,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            gamma=gamma,
         )
 
     # --- автосейв

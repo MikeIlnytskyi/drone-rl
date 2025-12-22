@@ -24,14 +24,7 @@ class YoloDepthRays:
         obstacle_conf_thr: float = 0.3,
         device: Optional[str] = None,
     ):
-        """
-        yolo_model_path   – шлях до ваг YOLO (наприклад, 'yolov8n.pt')
-        depth_model_type  – модель MiDaS: 'MiDaS_small', 'DPT_Small', 'DPT_Large' і т.д.
-        num_rays          – скільки "променів" (секторів) по ширині кадру
-        max_depth         – максимальна глибина, яку вважаємо (метри)
-        obstacle_conf_thr – мінімальна довіра YOLO для врахування об’єкта
-        device            – 'cuda' або 'cpu', якщо None → обираємо автоматично
-        """
+
         self.num_rays = num_rays
         self.max_depth = max_depth
         self.obstacle_conf_thr = obstacle_conf_thr
@@ -69,10 +62,7 @@ class YoloDepthRays:
 
 
     def _predict_depth(self, bgr_image: np.ndarray) -> np.ndarray:
-        """
-        Повертає depth-карту (H,W) у "метрах" (умовна шкала 0.5..max_depth).
-        MiDaS по суті дає відносну глибину, ми її нормалізуємо.
-        """
+
         img_rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
 
         input_batch = self.depth_transform(img_rgb).to(self.device)
@@ -80,7 +70,7 @@ class YoloDepthRays:
         with torch.no_grad():
             pred = self.depth_model(input_batch)
 
-            # pred: (1,H',W') або (H',W')
+
             if pred.ndim == 2:
                 pred = pred.unsqueeze(0).unsqueeze(0)
             elif pred.ndim == 3:
@@ -102,16 +92,13 @@ class YoloDepthRays:
         else:
             depth_norm = (depth_np - d_min) / (d_max - d_min)
 
-        depth_m = 0.5 + depth_norm * (self.max_depth - 0.5)
+
+        depth_m = 0.15 + (1.0 - depth_norm) * (self.max_depth - 0.15)
         return depth_m.astype(np.float32)
 
 
     def _run_yolo(self, bgr_image: np.ndarray, depth_shape: Tuple[int, int]):
-        """
-        Запускає YOLO, повертає:
-          - список детекцій (bbox, class_id, conf)
-          - маску obstacles_mask (H,W) = True там, де obstacles
-        """
+
         H, W = depth_shape
         img_rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
 
@@ -148,23 +135,16 @@ class YoloDepthRays:
 
         return detections, obstacles_mask
 
-
     def _depth_to_rays(self, depth_map: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
-        """
-        Робимо num_rays променів:
-          - ділимо зображення по ширині
-          - беремо центральну по висоті смугу
-          - в кожному секторі беремо мінімальну глибину ПЕРЕШКОДИ (якщо mask не None)
-            або просто мінімальну глибину, якщо mask is None.
-        Повертає масив (num_rays,) з відстанями.
-        """
+
         H, W = depth_map.shape
         rays = np.zeros((self.num_rays,), dtype=np.float32)
 
         sector_width = W // self.num_rays
 
+        # Дивимось на нижню половину кадру
         y_min = int(H * 0.3)
-        y_max = int(H * 0.7)
+        y_max = int(H * 0.6)
 
         for i in range(self.num_rays):
             x_start = i * sector_width
@@ -172,34 +152,29 @@ class YoloDepthRays:
 
             patch = depth_map[y_min:y_max, x_start:x_end]
 
+
+            is_yolo_obstacle = False
             if mask is not None:
                 patch_mask = mask[y_min:y_max, x_start:x_end]
                 if np.any(patch_mask):
+                    # Знайдено перешкоду YOLO! Беремо відстань до неї.
                     vals = patch[patch_mask]
-                else:
-                    # в цьому секторі YOLO не знайшов перешкод → вважаємо, що далеко
-                    rays[i] = self.max_depth
-                    continue
-            else:
+                    is_yolo_obstacle = True
+
+            if not is_yolo_obstacle:
+                # YOLO нічого не знайшов, або маски немає.
+                # Беремо просто найближчу точку в секторі за даними MiDaS.
                 vals = patch
 
+            # Знаходимо мінімальну відстань серед вибраних точок
             d = float(np.min(vals))
-            d = np.clip(d, 0.0, self.max_depth)
-            rays[i] = d
+            # Обрізаємо до [0, max_depth] про всяк випадок
+            rays[i] = np.clip(d, 0.0, self.max_depth)
 
         return rays
 
     def compute_rays(self, bgr_image: np.ndarray):
-        """
-        Головна функція:
-          - рахує depth_map
-          - запускає YOLO, будує obstacles_mask
-          - рахує псевдо-лідар-промені
-        Повертає:
-          rays: np.ndarray (num_rays,)
-          detections: список словників (bbox, class_id, conf)
-          depth_map: np.ndarray (H,W)
-        """
+
         if bgr_image is None or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
             raise ValueError("bgr_image має бути (H,W,3) BGR-кадром")
 

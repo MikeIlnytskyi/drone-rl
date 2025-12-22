@@ -1,99 +1,137 @@
-# drone_controller.py
 import asyncio
-from mavsdk import System
-from mavsdk.offboard import (
-    OffboardError,
-    VelocityBodyYawspeed,
-)
+import airsim
+import numpy as np
 
 
 class DroneController:
-    """
-    Обгортка над MAVSDK:
-    - підключення
-    - arm / takeoff / land
-    - Offboard + швидкість у body-frame (vx, vy, vz)
-    """
-
     def __init__(self):
-        self.drone = System()
-        self._offboard_started = False
+        self.client = airsim.MultirotorClient()
+        self._is_connected = False
+        self._client_lock = asyncio.Lock()
+        self.start_z = 0.0
 
-    async def connect(self, port: str):
-        await self.drone.connect(system_address=f"udp://:{port}")
-        print("[DroneController] Waiting for drone to connect...")
+    async def connect(self):
+        print("[DroneController] Connecting directly to AirSim client...")
+        loop = asyncio.get_event_loop()
+        try:
+            async with self._client_lock:
+                await loop.run_in_executor(None, self.client.confirmConnection)
+                self.client.enableApiControl(True)
+                state = await loop.run_in_executor(None, self.client.getMultirotorState)
+                self.start_z = state.kinematics_estimated.position.z_val
 
-        async for state in self.drone.core.connection_state():
-            if state.is_connected:
-                print("[DroneController] Connected!")
-                break
+            self._is_connected = True
+            print(f"[DroneController] Connected! Ground level set to Z={self.start_z:.2f}")
+        except Exception as e:
+            print(f"[DroneController] Connection failed: {e}")
+            self._is_connected = False
+            raise e
 
-        print("[DroneController] Waiting for global position / health...")
-        async for health in self.drone.telemetry.health():
-            # мінімальна перевірка
-            if (
-                health.is_global_position_ok
-                and health.is_home_position_ok
-                and health.is_gyrometer_calibration_ok
-            ):
-                print("[DroneController] Health OK")
-                break
+    def is_connected(self):
+        return self._is_connected
+
+    # --- ВИПРАВЛЕНИЙ RESET ---
+    async def reset_simulator(self):
+        """Скидає симулятор і готує дрон до польоту."""
+        print("[DroneController] Resetting simulator...")
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            # Використовуємо безпечніший синтаксис передачі аргументів
+            await loop.run_in_executor(None, self.client.reset)
+            await loop.run_in_executor(None, self.client.enableApiControl, True)
+            await loop.run_in_executor(None, self.client.armDisarm, True)
+
+            # Оновлюємо рівень землі після ресету
+            state = await loop.run_in_executor(None, self.client.getMultirotorState)
+            self.start_z = state.kinematics_estimated.position.z_val
+
+        print(f"[DroneController] Reset complete. Ground Z={self.start_z:.2f}")
+        # Одразу злітаємо після ресету
+        await self.arm_and_takeoff(3.0)
+
+    # --- Методи для отримання телеметрії ---
+
+    async def get_multirotor_state(self):
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            return await loop.run_in_executor(None, self.client.getMultirotorState)
+
+    async def get_position_data(self):
+        state = await self.get_multirotor_state()
+        current_z = state.kinematics_estimated.position.z_val
+        altitude_agl = self.start_z - current_z
+
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            gps_data = await loop.run_in_executor(None, self.client.getGpsData)
+
+        return altitude_agl, gps_data.gnss.geo_point
+
+    async def get_altitude(self) -> float:
+        alt, _ = await self.get_position_data()
+        return float(alt)
+
+    async def get_camera_image(self, camera_name="front_center"):
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            responses = await loop.run_in_executor(None, lambda: self.client.simGetImages([
+                airsim.ImageRequest(camera_name, airsim.ImageType.Scene, False, False)
+            ]))
+
+        if not responses or responses[0].height == 0 or responses[0].width == 0:
+            return None
+
+        img_resp = responses[0]
+        img1d = np.frombuffer(img_resp.image_data_uint8, dtype=np.uint8)
+        try:
+            img_bgr = img1d.reshape(img_resp.height, img_resp.width, 3)
+        except ValueError as e:
+            print(f"[DroneController] Error reshaping image: {e}")
+            return None
+        return img_bgr
+
+    # --- Команди керування ---
 
     async def arm_and_takeoff(self, altitude_m: float):
-        print("[DroneController] Arming...")
-        await self.drone.action.arm()
+        print(f"[DroneController] Arming and taking off to {altitude_m:.1f}m...")
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            await loop.run_in_executor(None, self.client.armDisarm, True)
+            await loop.run_in_executor(None, lambda: self.client.takeoffAsync().join())
 
-        print(f"[DroneController] Takeoff to {altitude_m} m...")
-        await self.drone.action.set_takeoff_altitude(altitude_m)
-        await self.drone.action.takeoff()
+            target_z_airsim = self.start_z - altitude_m
+            print(f"[DroneController] Moving to AirSim Z={target_z_airsim:.2f}...")
+            await loop.run_in_executor(None, lambda: self.client.moveToZAsync(target_z_airsim, 2.0).join())
+
+        print("[DroneController] Takeoff complete at target altitude.")
 
     async def land(self):
         print("[DroneController] Landing...")
-        await self.drone.action.land()
-
-    async def get_altitude(self) -> float:
-        async for pos in self.drone.telemetry.position():
-            return pos.relative_altitude_m
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            await loop.run_in_executor(None, lambda: self.client.landAsync().join())
+            print("[DroneController] Landed.")
+            await loop.run_in_executor(None, self.client.armDisarm, False)
 
     async def start_offboard(self):
-        """
-        Запускаємо offboard-режим зі нульовою швидкістю.
-        """
-        if self._offboard_started:
-            return
-
-        print("[DroneController] Starting offboard...")
-        # початкове значення обов'язкове
-        await self.drone.offboard.set_velocity_body(
-            VelocityBodyYawspeed(0.0, 0.0, 0.0, 0.0)
-        )
-
-        try:
-            await self.drone.offboard.start()
-            self._offboard_started = True
-            print("[DroneController] Offboard started")
-        except OffboardError as e:
-            print(f"[DroneController] Offboard start failed: {e}")
-            self._offboard_started = False
+        async with self._client_lock:
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(None, self.client.enableApiControl, True)
+        print("[DroneController] Ready for velocity commands (API control enabled).")
 
     async def stop_offboard(self):
-        if not self._offboard_started:
-            return
-        try:
-            await self.drone.offboard.stop()
-            print("[DroneController] Offboard stopped")
-        except OffboardError as e:
-            print(f"[DroneController] Offboard stop failed: {e}")
-        finally:
-            self._offboard_started = False
+        print("[DroneController] Stopping (hovering)...")
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            await loop.run_in_executor(None, lambda: self.client.hoverAsync().join())
 
     async def set_velocity_body(self, vx: float, vy: float, vz: float, yaw_rate: float = 0.0):
-        """
-        Встановити швидкість у body-frame (м/с).
-        Викликається з нашого Auto-RL-циклу.
-        """
-        if not self._offboard_started:
-            await self.start_offboard()
-
-        cmd = VelocityBodyYawspeed(vx, vy, vz, yaw_rate)
-        await self.drone.offboard.set_velocity_body(cmd)
+        duration = 0.25
+        loop = asyncio.get_event_loop()
+        async with self._client_lock:
+            self.client.moveByVelocityBodyFrameAsync(
+                vx, vy, vz,
+                duration,
+                drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                yaw_mode=airsim.YawMode(is_rate=True, yaw_or_rate=yaw_rate)
+            )

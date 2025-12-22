@@ -8,10 +8,7 @@ from yolo_depth_rays import YoloDepthRays
 
 
 def get_camera_bgr(client) -> np.ndarray:
-    """
-    Зчитує RGB-картинку з AirSim і повертає BGR np.ndarray (H, W, 3).
-    Камера: "0", ImageType.Scene.
-    """
+
     responses = client.simGetImages(
         [
             airsim.ImageRequest(
@@ -69,7 +66,7 @@ def main():
 
         # 3.3. Дебаг-інформація по променях
         rays = np.asarray(rays, dtype=np.float32)
-        print(f"[Rays] shape = {rays.shape}, first 10 = {rays[:10]}")
+        print(f"[Rays] shape = {rays.shape}, first 10 = {rays[:32]}")
         print(f"[Rays] min = {float(rays.min()):.2f} m, max = {float(rays.max()):.2f} m")
 
         # 3.4. Детекції (якщо YoloDepthRays їх повертає)
