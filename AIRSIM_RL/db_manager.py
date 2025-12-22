@@ -20,10 +20,7 @@ class DroneDBManager:
         print(f"[DBManager] Connected to SQLite database: {full_db_path}")
 
     def _create_tables(self):
-        """Створює структуру таблиць відповідно до опису в ПЗ."""
-
         # 1. Таблиця episodes (загальна інформація про епізод)
-        # ВИПРАВЛЕНО: Прибрано коментарі з SQL запиту
         self.cursor.execute('''
             CREATE TABLE IF NOT EXISTS episodes (
                 episode_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,7 +89,7 @@ class DroneDBManager:
     # --- Методи для запису даних ---
 
     def log_agent_params(self, experiment_name, total_timesteps, model_type, params_dict):
-        """Записує параметри перед початком навчання."""
+
         try:
             self.cursor.execute('''
                 INSERT INTO agent_params (timestamp, experiment_name, total_timesteps, model_type, hyperparameters_json)
@@ -104,7 +101,7 @@ class DroneDBManager:
             print(f"[DBManager ERROR] Could not log agent params: {e}")
 
     def log_episode_summary(self, episode_data):
-        """Записує підсумки епізоду і повертає його ID."""
+
         try:
             duration = 0.0
             if 'start_time_ts' in episode_data and 'end_time_ts' in episode_data:
@@ -139,7 +136,7 @@ class DroneDBManager:
             return None
 
     def log_steps_batch(self, steps_data_list):
-        """Масовий запис покрокових метрик для швидкодії."""
+
         if not steps_data_list:
             return
         try:
@@ -153,7 +150,7 @@ class DroneDBManager:
             print(f"[DBManager ERROR] Could not log steps batch: {e}")
 
     def log_crash_event(self, crash_data):
-        """Записує подію зіткнення."""
+
         try:
             self.cursor.execute('''
                 INSERT INTO crash_events (episode_id, step_num, pos_x, pos_y, pos_z, obstacle_distance_at_crash)
